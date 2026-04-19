@@ -24,6 +24,20 @@ const uploadsRoutes = require('./routes/uploads');
 const app = express();
 app.use(express.json());
 
+// 스키마 마이그레이션 (멱등 — 이미 존재하면 무시)
+db.query(`
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS trust_score INTEGER DEFAULT 100;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS trust_score INTEGER DEFAULT 100;
+  CREATE TABLE IF NOT EXISTS disputes (
+    id SERIAL PRIMARY KEY,
+    order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id),
+    store_id INTEGER NOT NULL REFERENCES stores(id),
+    user_id  INTEGER NOT NULL REFERENCES users(id),
+    reason   TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+  );
+`).catch((err) => console.error('[migration] failed:', err.message));
+
 // 업로드된 이미지 정적 파일 서빙
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 

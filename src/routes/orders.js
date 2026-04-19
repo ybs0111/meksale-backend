@@ -1,7 +1,6 @@
 const express = require('express');
 const db = require('../db');
 const { authenticate } = require('../middleware/auth');
-const kakao = require('../payments/kakao');
 
 const router = express.Router();
 
@@ -9,54 +8,37 @@ function genPickupCode() {
   return Math.floor(100000 + Math.random() * 900000).toString();
 }
 
-// POST /orders — 묶음 구매 (트랜잭션 + FOR UPDATE)
-// 재고는 즉시 선점 차감하되, 주문 상태는 'pending' 으로 생성된다.
-// 이후 결제 승인 콜백에서 'paid' 로 전환되며, 실패/취소 시 재고를 복구한다.
+// POST /orders — 예약 (결제 없음, 현장결제 방식)
+// 재고 즉시 선점, status='reserved' 로 생성
 router.post('/', authenticate, async (req, res) => {
   const body = req.body || {};
   const { bundle_id, quantity } = body;
-  // 결제 수단: snake_case(payment_provider) 정식, frontend 호환을 위해 camelCase(paymentProvider) 도 수용.
-  const provider = body.payment_provider || body.paymentProvider || 'kakaopay';
-  // 픽업 슬롯: 정식 snake_case(pickup_scheduled_at), 호환 camelCase(pickupScheduledAt) 도 수용.
   const pickupScheduledRaw = body.pickup_scheduled_at || body.pickupScheduledAt;
 
   const bundleId = parseInt(bundle_id, 10);
   const qty = parseInt(quantity, 10);
   if (!bundleId || !qty || qty <= 0) return res.status(400).json({ error: 'invalid_input' });
-  if (!['kakaopay', 'tosspay'].includes(provider)) {
-    return res.status(400).json({ error: 'invalid_payment_provider' });
-  }
 
-  // 픽업 슬롯 1차 검증 (형식/과거). 범위/슬롯 정렬 검증은 bundle 잠금 후 수행.
   if (!pickupScheduledRaw) return res.status(400).json({ error: 'invalid_pickup_time' });
   const pickupScheduledAt = new Date(pickupScheduledRaw);
-  if (isNaN(pickupScheduledAt.getTime())) {
-    return res.status(400).json({ error: 'invalid_pickup_time' });
-  }
-  if (pickupScheduledAt.getTime() <= Date.now()) {
-    return res.status(400).json({ error: 'pickup_in_past' });
-  }
+  if (isNaN(pickupScheduledAt.getTime())) return res.status(400).json({ error: 'invalid_pickup_time' });
+  if (pickupScheduledAt.getTime() <= Date.now()) return res.status(400).json({ error: 'pickup_in_past' });
 
   const client = await db.getClient();
   try {
     await client.query('BEGIN');
     const b = await client.query(
-      `SELECT id, store_id, title, price, quantity_remaining, status,
-              pickup_start_at, pickup_end_at
+      `SELECT id, store_id, title, price, quantity_remaining, status, pickup_start_at, pickup_end_at
        FROM bundles WHERE id = $1 FOR UPDATE`,
       [bundleId]
     );
     const bundle = b.rows[0];
     if (!bundle) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'bundle_not_found' }); }
-
-    // 가드 순서 (EC-04-10 회귀 고정): status → 만료 → 슬롯 → 재고.
     if (bundle.status !== 'active') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'bundle_unavailable' }); }
     if (new Date(bundle.pickup_end_at).getTime() <= Date.now()) {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'bundle_expired' });
     }
-    // 픽업 슬롯 검증: bundle 픽업 윈도우 안 + 절대 정각/30분 그리드 (UTC epoch 기준).
-    // 절대 그리드: UTC epoch 를 30분으로 나눈 나머지가 0 이어야 함 → minute∈{0,30}, sec/ms=0.
     const startMs = new Date(bundle.pickup_start_at).getTime();
     const endMs = new Date(bundle.pickup_end_at).getTime();
     const pickMs = pickupScheduledAt.getTime();
@@ -69,16 +51,17 @@ router.post('/', authenticate, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'invalid_pickup_slot' });
     }
-    if (bundle.quantity_remaining < qty) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'insufficient_stock' }); }
+    if (bundle.quantity_remaining < qty) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'insufficient_stock' });
+    }
 
     const totalPrice = bundle.price * qty;
     const pickupCode = genPickupCode();
 
-    // BUG-011 수정: 'paid' 하드코딩 제거. 기본값(pending)으로 생성.
     const o = await client.query(
       `INSERT INTO orders (user_id, bundle_id, store_id, quantity, total_price, pickup_code, status, pickup_scheduled_at)
-       VALUES ($1,$2,$3,$4,$5,$6,'pending',$7)
-       RETURNING *`,
+       VALUES ($1,$2,$3,$4,$5,$6,'reserved',$7) RETURNING *`,
       [req.user.sub, bundle.id, bundle.store_id, qty, totalPrice, pickupCode, pickupScheduledAt.toISOString()]
     );
     const order = o.rows[0];
@@ -93,96 +76,163 @@ router.post('/', authenticate, async (req, res) => {
       [newRemaining, bundle.id]
     );
 
-    // 결제 ready — 카카오페이 (tosspay는 다음 단계). 실패 시 트랜잭션 롤백으로 재고도 원복된다.
-    let payment;
-    if (provider === 'kakaopay') {
-      const ready = await kakao.ready({
-        orderId: order.id,
-        userId: req.user.sub,
-        itemName: bundle.title,
-        quantity: qty,
-        totalAmount: totalPrice,
-      });
-      const pay = await client.query(
-        `INSERT INTO payments (order_id, provider, provider_tid, amount, status, ready_payload)
-         VALUES ($1,'kakaopay',$2,$3,'ready',$4)
-         RETURNING *`,
-        [order.id, ready.tid, totalPrice, ready.raw]
-      );
-      payment = { ...pay.rows[0], redirect_url: ready.redirectUrl };
-    } else {
-      // tosspay: 다음 단계
-      await client.query('ROLLBACK');
-      return res.status(501).json({ error: 'provider_not_implemented' });
-    }
-
     await client.query('COMMIT');
-    return res.status(201).json({ order, payment });
+    return res.status(201).json({ order });
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch (_) { /* noop */ }
+    try { await client.query('ROLLBACK'); } catch (_) {}
     console.error('POST /orders failed:', err);
     if (res.headersSent) return;
-    const mapped = db.mapPgError(err);
-    if (mapped) return res.status(mapped.status).json({ error: mapped.error });
     return res.status(500).json({ error: 'server_error' });
   } finally {
     client.release();
   }
 });
 
-// POST /orders/:orderId/cancel — 주문 취소 (재고 복구 + 결제 취소)
-// - status='pending' 또는 'paid' (픽업 전) 만 취소 가능.
-// - 재고 복구는 FOR UPDATE 로 bundle 행을 다시 잠가 안전하게 수행.
-router.post('/:orderId/cancel', authenticate, async (req, res) => {
+// POST /orders/:id/confirm — 점주가 예약 확인
+router.post('/:orderId/confirm', authenticate, async (req, res) => {
   const orderId = parseInt(req.params.orderId, 10);
   if (!orderId) return res.status(400).json({ error: 'invalid_order_id' });
-
   const client = await db.getClient();
   try {
     await client.query('BEGIN');
-    const o = await client.query(
-      `SELECT * FROM orders WHERE id = $1 FOR UPDATE`,
+    const o = await client.query(`SELECT o.*, s.owner_id FROM orders o JOIN stores s ON s.id = o.store_id WHERE o.id = $1 FOR UPDATE`, [orderId]);
+    const order = o.rows[0];
+    if (!order) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'order_not_found' }); }
+    if (order.owner_id !== req.user.sub) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'forbidden' }); }
+    if (order.status !== 'reserved') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'order_not_reservable' }); }
+    const upd = await client.query(
+      `UPDATE orders SET status = 'confirmed', updated_at = NOW() WHERE id = $1 RETURNING *`,
       [orderId]
     );
+    await client.query('COMMIT');
+    return res.json({ order: upd.rows[0] });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    return res.status(500).json({ error: 'server_error' });
+  } finally { client.release(); }
+});
+
+// POST /orders/:id/complete — 점주가 현장결제 완료 확인
+router.post('/:orderId/complete', authenticate, async (req, res) => {
+  const orderId = parseInt(req.params.orderId, 10);
+  if (!orderId) return res.status(400).json({ error: 'invalid_order_id' });
+  const client = await db.getClient();
+  try {
+    await client.query('BEGIN');
+    const o = await client.query(`SELECT o.*, s.owner_id FROM orders o JOIN stores s ON s.id = o.store_id WHERE o.id = $1 FOR UPDATE`, [orderId]);
+    const order = o.rows[0];
+    if (!order) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'order_not_found' }); }
+    if (order.owner_id !== req.user.sub) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'forbidden' }); }
+    if (!['reserved', 'confirmed'].includes(order.status)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'order_not_completable' });
+    }
+    const upd = await client.query(
+      `UPDATE orders SET status = 'completed', picked_up_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [orderId]
+    );
+    await client.query('COMMIT');
+    return res.json({ order: upd.rows[0] });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    return res.status(500).json({ error: 'server_error' });
+  } finally { client.release(); }
+});
+
+// POST /orders/:id/no-show — 점주가 노쇼 처리 (재고 복구 + 고객 신뢰점수 하락)
+router.post('/:orderId/no-show', authenticate, async (req, res) => {
+  const orderId = parseInt(req.params.orderId, 10);
+  if (!orderId) return res.status(400).json({ error: 'invalid_order_id' });
+  const client = await db.getClient();
+  try {
+    await client.query('BEGIN');
+    const o = await client.query(`SELECT o.*, s.owner_id FROM orders o JOIN stores s ON s.id = o.store_id WHERE o.id = $1 FOR UPDATE`, [orderId]);
+    const order = o.rows[0];
+    if (!order) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'order_not_found' }); }
+    if (order.owner_id !== req.user.sub) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'forbidden' }); }
+    if (!['reserved', 'confirmed'].includes(order.status)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'order_not_active' });
+    }
+    // 재고 복구
+    await client.query(
+      `UPDATE bundles SET quantity_remaining = quantity_remaining + $1,
+         status = CASE WHEN status = 'soldout' THEN 'active' ELSE status END,
+         updated_at = NOW() WHERE id = $2`,
+      [order.quantity, order.bundle_id]
+    );
+    // 고객 신뢰점수 -10
+    await client.query(
+      `UPDATE users SET trust_score = GREATEST(0, COALESCE(trust_score, 100) - 10) WHERE id = $1`,
+      [order.user_id]
+    );
+    const upd = await client.query(
+      `UPDATE orders SET status = 'no_show', updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [orderId]
+    );
+    await client.query('COMMIT');
+    return res.json({ order: upd.rows[0] });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    return res.status(500).json({ error: 'server_error' });
+  } finally { client.release(); }
+});
+
+// POST /orders/:id/dispute — 고객이 점포 불만 신고 (완료 후 3일 이내)
+router.post('/:orderId/dispute', authenticate, async (req, res) => {
+  const orderId = parseInt(req.params.orderId, 10);
+  if (!orderId) return res.status(400).json({ error: 'invalid_order_id' });
+  const { reason } = req.body || {};
+  if (!reason || typeof reason !== 'string' || reason.trim().length < 10) {
+    return res.status(400).json({ error: 'reason_too_short' });
+  }
+  const o = await db.query(`SELECT * FROM orders WHERE id = $1`, [orderId]);
+  const order = o.rows[0];
+  if (!order) return res.status(404).json({ error: 'order_not_found' });
+  if (order.user_id !== req.user.sub) return res.status(403).json({ error: 'forbidden' });
+  if (order.status !== 'completed') return res.status(409).json({ error: 'only_completed_orders' });
+  const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+  if (new Date(order.picked_up_at) < threeDaysAgo) {
+    return res.status(409).json({ error: 'dispute_period_expired' });
+  }
+  try {
+    const { rows } = await db.query(
+      `INSERT INTO disputes (order_id, store_id, user_id, reason) VALUES ($1,$2,$3,$4) RETURNING *`,
+      [orderId, order.store_id, req.user.sub, reason.trim()]
+    );
+    // 점포 신뢰점수 -5
+    await db.query(
+      `UPDATE stores SET trust_score = GREATEST(0, COALESCE(trust_score, 100) - 5) WHERE id = $1`,
+      [order.store_id]
+    );
+    return res.status(201).json({ dispute: rows[0] });
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ error: 'dispute_already_filed' });
+    return res.status(500).json({ error: 'server_error' });
+  }
+});
+
+// POST /orders/:id/cancel — 취소 (reserved/confirmed 상태만, 재고 복구)
+router.post('/:orderId/cancel', authenticate, async (req, res) => {
+  const orderId = parseInt(req.params.orderId, 10);
+  if (!orderId) return res.status(400).json({ error: 'invalid_order_id' });
+  const client = await db.getClient();
+  try {
+    await client.query('BEGIN');
+    const o = await client.query(`SELECT * FROM orders WHERE id = $1 FOR UPDATE`, [orderId]);
     const order = o.rows[0];
     if (!order) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'order_not_found' }); }
     if (order.user_id !== req.user.sub) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'forbidden' }); }
-    if (!['pending', 'paid'].includes(order.status)) {
+    if (!['reserved', 'confirmed', 'pending', 'paid'].includes(order.status)) {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'order_not_cancelable' });
     }
-    if (order.picked_up_at) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'already_picked_up' }); }
-
-    // 재고 복구
     await client.query(
-      `SELECT id FROM bundles WHERE id = $1 FOR UPDATE`,
-      [order.bundle_id]
-    );
-    await client.query(
-      `UPDATE bundles
-       SET quantity_remaining = quantity_remaining + $1,
-           status = CASE WHEN status = 'soldout' THEN 'active' ELSE status END,
-           updated_at = NOW()
-       WHERE id = $2`,
+      `UPDATE bundles SET quantity_remaining = quantity_remaining + $1,
+         status = CASE WHEN status = 'soldout' THEN 'active' ELSE status END,
+         updated_at = NOW() WHERE id = $2`,
       [order.quantity, order.bundle_id]
     );
-
-    // 결제 취소 (이미 approved 상태일 때만 PG 취소 호출)
-    const p = await client.query(
-      `SELECT * FROM payments WHERE order_id = $1 FOR UPDATE`,
-      [orderId]
-    );
-    const payment = p.rows[0];
-    if (payment && payment.status === 'approved' && payment.provider === 'kakaopay') {
-      await kakao.cancel({ tid: payment.provider_tid, amount: payment.amount });
-    }
-    if (payment) {
-      await client.query(
-        `UPDATE payments SET status = 'canceled', updated_at = NOW() WHERE id = $1`,
-        [payment.id]
-      );
-    }
-
     const upd = await client.query(
       `UPDATE orders SET status = 'canceled', updated_at = NOW() WHERE id = $1 RETURNING *`,
       [orderId]
@@ -190,19 +240,33 @@ router.post('/:orderId/cancel', authenticate, async (req, res) => {
     await client.query('COMMIT');
     return res.json({ order: upd.rows[0] });
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch (_) { /* noop */ }
-    console.error('POST /orders/:id/cancel failed:', err);
-    if (res.headersSent) return;
-    const mapped = db.mapPgError(err);
-    if (mapped) return res.status(mapped.status).json({ error: mapped.error });
+    try { await client.query('ROLLBACK'); } catch (_) {}
     return res.status(500).json({ error: 'server_error' });
-  } finally {
-    client.release();
-  }
+  } finally { client.release(); }
 });
 
-// GET /orders/:userId  (기존 경로, deprecated)
-// GET /users/:userId/orders 와 동일 동작.
+// GET /stores/:storeId/orders — 점주가 자기 가게 주문 목록 조회
+router.get('/store/:storeId', authenticate, async (req, res) => {
+  const storeId = parseInt(req.params.storeId, 10);
+  if (!storeId) return res.status(400).json({ error: 'invalid_store_id' });
+  const store = await db.query(`SELECT owner_id FROM stores WHERE id = $1`, [storeId]);
+  if (!store.rows[0]) return res.status(404).json({ error: 'store_not_found' });
+  if (store.rows[0].owner_id !== req.user.sub) return res.status(403).json({ error: 'forbidden' });
+  const { rows } = await db.query(
+    `SELECT o.*, b.title AS bundle_title, u.name AS customer_name,
+            COALESCE(u.trust_score, 100) AS customer_trust_score
+     FROM orders o
+     JOIN bundles b ON b.id = o.bundle_id
+     JOIN users u ON u.id = o.user_id
+     WHERE o.store_id = $1
+     ORDER BY o.created_at DESC
+     LIMIT 200`,
+    [storeId]
+  );
+  return res.json({ orders: rows });
+});
+
+// GET /orders/:userId (기존 경로 호환)
 async function listUserOrders(req, res) {
   const userId = parseInt(req.params.userId, 10);
   if (!userId) return res.status(400).json({ error: 'invalid_user_id' });
