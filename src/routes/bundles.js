@@ -1,6 +1,6 @@
 const express = require('express');
 const db = require('../db');
-const { authenticate, requireRole } = require('../middleware/auth');
+const { authenticate } = require('../middleware/auth');
 
 const router = express.Router();
 
@@ -65,7 +65,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /bundles (owner only, must own store)
-router.post('/', authenticate, requireRole('owner'), async (req, res) => {
+router.post('/', authenticate, async (req, res) => {
   const {
     store_id, title, description, price, original_price,
     quantity_total, pickup_start_at, pickup_end_at, expires_today, image_url,

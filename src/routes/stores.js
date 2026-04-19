@@ -1,6 +1,6 @@
 const express = require('express');
 const db = require('../db');
-const { authenticate, requireRole } = require('../middleware/auth');
+const { authenticate } = require('../middleware/auth');
 
 const router = express.Router();
 
@@ -109,7 +109,7 @@ function parseTimeField(v) {
 }
 
 // POST /stores (owner only) — district + store_type 필수, 운영시간/이미지는 선택.
-router.post('/', authenticate, requireRole('owner'), async (req, res) => {
+router.post('/', authenticate, async (req, res) => {
   const {
     name, brand, store_type, city, district, dong, address,
     latitude, longitude, phone, open_time, close_time, image_url,
